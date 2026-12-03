@@ -2,7 +2,7 @@ FrostScreen - Windows 10 / 11 Desktop Snow
 ==========================================
 
 Nederlands (3 snelle stappen):
-1. Pak dit .zip-bestand uit (rechtermuisknop -> Alles uitpakken).
+1. Pak dit .zip-bestand uit (rechtermuisknop -> ZIP downloaden).
 2. Dubbelklik op "FrostScreen-Setup.bat".
    (Krijg je "Windows heeft uw pc beschermd"? Klik op Meer informatie -> Toch uitvoeren.)
 3. Klik in het installatiescherm op "Continue" -> "Install".
