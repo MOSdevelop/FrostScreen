@@ -1,9 +1,14 @@
 @echo off
-setlocal
+chcp 65001 >nul
+setlocal EnableExtensions
 set "FROST_SELF=%~f0"
-set "FROST_SETUP_CS=%TEMP%\FrostScreenSetup_%RANDOM%_%RANDOM%.cs"
-set "FROST_APP_CS=%TEMP%\FrostScreenApp_%RANDOM%_%RANDOM%.cs"
-set "FROST_SETUP_EXE=%TEMP%\FrostScreenSetup_%RANDOM%_%RANDOM%.exe"
+set "WORK_TMP=%TEMP%"
+if not defined WORK_TMP set "WORK_TMP=%LOCALAPPDATA%\Temp"
+if not exist "%WORK_TMP%" mkdir "%WORK_TMP%" >nul 2>&1
+if not exist "%WORK_TMP%" set "WORK_TMP=%~dp0"
+set "FROST_SETUP_CS=%WORK_TMP%\FrostScreenSetup_%RANDOM%_%RANDOM%.cs"
+set "FROST_APP_CS=%WORK_TMP%\FrostScreenApp_%RANDOM%_%RANDOM%.cs"
+set "FROST_SETUP_EXE=%WORK_TMP%\FrostScreenSetup_%RANDOM%_%RANDOM%.exe"
 set "PS_EXE=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
 if not exist "%PS_EXE%" set "PS_EXE=powershell.exe"
 
@@ -24,22 +29,20 @@ if not exist "%CSC%" (
 )
 
 echo Opening FrostScreen Installer (1-2 seconds)...
-"%PS_EXE%" -NoProfile -Command "$raw = [System.IO.File]::ReadAllText($env:FROST_SELF, [System.Text.Encoding]::UTF8); $p1 = $raw -split ('//__FROSTSCREEN_' + 'SETUP_START__'), 2; if ($p1.Length -lt 2) { exit 2 }; $p2 = $p1[1] -split ('//__FROSTSCREEN_' + 'APP_START__'), 2; if ($p2.Length -lt 2) { exit 3 }; $enc = New-Object System.Text.UTF8Encoding $true; [System.IO.File]::WriteAllText($env:FROST_SETUP_CS, $p2[0], $enc); [System.IO.File]::WriteAllText($env:FROST_APP_CS, $p2[1], $enc)"
+"%PS_EXE%" -NoProfile -ExecutionPolicy Bypass -Command "& { $m1 = '//__FROSTSCREEN_' + 'SETUP_START__'; $m2 = '//__FROSTSCREEN_' + 'APP_START__'; $lines = @(Get-Content -LiteralPath $env:FROST_SELF -Encoding UTF8 -ReadCount 0); $i1 = -1; $i2 = -1; for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -eq $m1) { $i1 = $i } elseif ($lines[$i] -eq $m2) { $i2 = $i; break } }; if ($i1 -lt 0 -or $i2 -le ($i1 + 1) -or ($i2 + 1) -ge $lines.Count) { exit 2 }; Set-Content -LiteralPath $env:FROST_SETUP_CS -Value ($lines[($i1 + 1)..($i2 - 1)]) -Encoding UTF8; Set-Content -LiteralPath $env:FROST_APP_CS -Value ($lines[($i2 + 1)..($lines.Count - 1)]) -Encoding UTF8 }"
 
 if errorlevel 1 (
     echo Could not prepare FrostScreen installer files.
     pause
     exit /b 1
 )
+if not exist "%FROST_SETUP_CS%" (
+    echo FrostScreenSetup.cs could not be written to "%WORK_TMP%".
+    pause
+    exit /b 1
+)
 
-"%CSC%" /nologo /target:winexe /utf8output /optimize+ /out:"%FROST_SETUP_EXE%" ^
-  /reference:"%WPF%\PresentationFramework.dll" ^
-  /reference:"%WPF%\PresentationCore.dll" ^
-  /reference:"%WPF%\WindowsBase.dll" ^
-  /reference:"%FX%\System.Xaml.dll" ^
-  /reference:"%FX%\System.Windows.Forms.dll" ^
-  /reference:"%FX%\System.Drawing.dll" ^
-  "%FROST_SETUP_CS%"
+"%CSC%" /nologo /target:winexe /codepage:65001 /utf8output /optimize+ /out:"%FROST_SETUP_EXE%" /reference:"%WPF%\PresentationFramework.dll" /reference:"%WPF%\PresentationCore.dll" /reference:"%WPF%\WindowsBase.dll" /reference:"%FX%\System.Xaml.dll" /reference:"%FX%\System.Windows.Forms.dll" /reference:"%FX%\System.Drawing.dll" "%FROST_SETUP_CS%"
 
 if errorlevel 1 (
     echo Could not build FrostScreen Setup Wizard.
@@ -50,7 +53,16 @@ if errorlevel 1 (
 )
 
 del "%FROST_SETUP_CS%" >nul 2>&1
-start "" "%FROST_SETUP_EXE%" "%FROST_APP_CS%"
+start "" "%FROST_SETUP_EXE%" "%FROST_APP_CS%" "%FROST_SELF%"
+if errorlevel 1 (
+    ping -n 2 127.0.0.1 >nul 2>&1
+    start "" "%FROST_SETUP_EXE%" "%FROST_APP_CS%" "%FROST_SELF%"
+)
+if errorlevel 1 (
+    echo Could not launch FrostScreen Setup Wizard.
+    pause
+    exit /b 1
+)
 exit /b
 //__FROSTSCREEN_SETUP_START__
 using System;
@@ -58,6 +70,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using System.Text;
+using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -75,13 +88,16 @@ namespace FrostScreenSetupWizard
         private const string UninstallRegKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\FrostScreen";
         private const string RunRegKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
 
-        private readonly string _appCsPath;
+        private string _appCsPath;
+        private readonly string _selfBatPath;
         private readonly string _installDir;
         private readonly string _exePath;
+        private readonly string _stageExePath;
         private readonly string _icoPath;
         private readonly string _uninstallBatPath;
-        private readonly string _cscOutLog;
-        private readonly string _cscErrLog;
+        private readonly object _logLock = new object();
+        private StringBuilder _cscOutBuf = new StringBuilder();
+        private StringBuilder _cscErrBuf = new StringBuilder();
 
         private readonly Border[] _stepDots = new Border[4];
         private readonly TextBlock[] _stepNums = new TextBlock[4];
@@ -114,17 +130,20 @@ namespace FrostScreenSetupWizard
         private DispatcherTimer _timer;
         private double _animProgress = 42.0;
 
-        public SetupWindow(string appCsPath)
+        public SetupWindow(string appCsPath, string selfBatPath)
         {
             _appCsPath = appCsPath;
+            _selfBatPath = selfBatPath;
             string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (string.IsNullOrEmpty(localApp))
+            {
+                localApp = Environment.GetEnvironmentVariable("LOCALAPPDATA") ?? System.IO.Path.GetTempPath();
+            }
             _installDir = System.IO.Path.Combine(System.IO.Path.Combine(localApp, "Programs"), "FrostScreen");
             _exePath = System.IO.Path.Combine(_installDir, "FrostScreen.exe");
+            _stageExePath = System.IO.Path.Combine(_installDir, "FrostScreen.stage.exe");
             _icoPath = System.IO.Path.Combine(_installDir, "FrostScreen.ico");
             _uninstallBatPath = System.IO.Path.Combine(_installDir, "Uninstall-FrostScreen.bat");
-            string tmp = System.IO.Path.GetTempPath();
-            _cscOutLog = System.IO.Path.Combine(tmp, "FrostScreen_csc_out.log");
-            _cscErrLog = System.IO.Path.Combine(tmp, "FrostScreen_csc_err.log");
 
             Title = "Install FrostScreen";
             Width = 668;
@@ -530,15 +549,29 @@ namespace FrostScreenSetupWizard
 
         private void StopRunningFrostScreen()
         {
-            var procs = Process.GetProcessesByName("FrostScreen");
-            for (int i = 0; i < procs.Length; i++)
+            bool killedAny = false;
+            string[] names = new string[] { "FrostScreen", "FrostScreenLive" };
+            for (int n = 0; n < names.Length; n++)
             {
-                try
+                var procs = Process.GetProcessesByName(names[n]);
+                for (int i = 0; i < procs.Length; i++)
                 {
-                    procs[i].Kill();
-                    procs[i].WaitForExit(2000);
+                    try
+                    {
+                        procs[i].Kill();
+                        procs[i].WaitForExit(2500);
+                        killedAny = true;
+                    }
+                    catch { }
+                    finally
+                    {
+                        try { procs[i].Dispose(); } catch { }
+                    }
                 }
-                catch { }
+            }
+            if (killedAny)
+            {
+                Thread.Sleep(300);
             }
         }
 
@@ -639,6 +672,30 @@ namespace FrostScreenSetupWizard
             _btnBack.Content = "Go Back";
         }
 
+        private bool EnsureAppSourceFile()
+        {
+            if (!string.IsNullOrEmpty(_appCsPath) && File.Exists(_appCsPath)) return true;
+            if (!string.IsNullOrEmpty(_selfBatPath) && File.Exists(_selfBatPath))
+            {
+                try
+                {
+                    string raw = File.ReadAllText(_selfBatPath, Encoding.UTF8);
+                    string marker = "//__FROSTSCREEN_" + "APP_START__";
+                    int idx = raw.IndexOf(marker, StringComparison.Ordinal);
+                    if (idx >= 0)
+                    {
+                        string appSource = raw.Substring(idx + marker.Length);
+                        string fallbackPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "FrostScreenApp_" + Guid.NewGuid().ToString("N") + ".cs");
+                        File.WriteAllText(fallbackPath, appSource, new UTF8Encoding(true));
+                        _appCsPath = fallbackPath;
+                        return true;
+                    }
+                }
+                catch { }
+            }
+            return false;
+        }
+
         private void StartInstallFlow()
         {
             _isUninstalling = false;
@@ -647,9 +704,9 @@ namespace FrostScreenSetupWizard
 
             try
             {
-                if (string.IsNullOrEmpty(_appCsPath) || !File.Exists(_appCsPath))
+                if (!EnsureAppSourceFile())
                 {
-                    throw new FileNotFoundException("FrostScreen application source file was not found.");
+                    throw new FileNotFoundException("FrostScreen application source file was not found. Please extract FrostScreen-Windows.zip and run FrostScreen-Setup.bat again.");
                 }
 
                 _progressBar.Value = 16;
@@ -659,7 +716,25 @@ namespace FrostScreenSetupWizard
                 _progressBar.Value = 30;
                 _txtProgressStatus.Text = "Creating program folder & snowflake icon...";
                 Directory.CreateDirectory(_installDir);
-                WriteSnowflakeIco(_icoPath);
+
+                bool icoWritten = false;
+                for (int attempt = 0; attempt < 4; attempt++)
+                {
+                    try
+                    {
+                        WriteSnowflakeIco(_icoPath);
+                        icoWritten = true;
+                        break;
+                    }
+                    catch
+                    {
+                        Thread.Sleep(180);
+                    }
+                }
+                if (!icoWritten && !File.Exists(_icoPath))
+                {
+                    WriteSnowflakeIco(_icoPath);
+                }
 
                 string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
                 string fx64 = System.IO.Path.Combine(System.IO.Path.Combine(System.IO.Path.Combine(winDir, "Microsoft.NET"), "Framework64"), "v4.0.30319");
@@ -673,35 +748,66 @@ namespace FrostScreenSetupWizard
                 string cscPath = System.IO.Path.Combine(fxDir, "csc.exe");
                 string wpfDir = System.IO.Path.Combine(fxDir, "WPF");
 
-                string args = string.Join(" ", new string[]
+                try { if (File.Exists(_stageExePath)) File.Delete(_stageExePath); } catch { }
+
+                var argList = new System.Collections.Generic.List<string>();
+                argList.Add("/nologo");
+                argList.Add("/target:winexe");
+                argList.Add("/codepage:65001");
+                argList.Add("/utf8output");
+                argList.Add("/optimize+");
+                if (File.Exists(_icoPath))
                 {
-                    "/nologo",
-                    "/target:winexe",
-                    "/utf8output",
-                    "/optimize+",
-                    "/win32icon:\"" + _icoPath + "\"",
-                    "/out:\"" + _exePath + "\"",
-                    "/reference:\"" + System.IO.Path.Combine(wpfDir, "PresentationFramework.dll") + "\"",
-                    "/reference:\"" + System.IO.Path.Combine(wpfDir, "PresentationCore.dll") + "\"",
-                    "/reference:\"" + System.IO.Path.Combine(wpfDir, "WindowsBase.dll") + "\"",
-                    "/reference:\"" + System.IO.Path.Combine(fxDir, "System.Xaml.dll") + "\"",
-                    "/reference:\"" + System.IO.Path.Combine(fxDir, "System.Windows.Forms.dll") + "\"",
-                    "/reference:\"" + System.IO.Path.Combine(fxDir, "System.Drawing.dll") + "\"",
-                    "\"" + _appCsPath + "\""
-                });
+                    argList.Add("/win32icon:\"" + _icoPath + "\"");
+                }
+                argList.Add("/out:\"" + _stageExePath + "\"");
+                argList.Add("/reference:\"" + System.IO.Path.Combine(wpfDir, "PresentationFramework.dll") + "\"");
+                argList.Add("/reference:\"" + System.IO.Path.Combine(wpfDir, "PresentationCore.dll") + "\"");
+                argList.Add("/reference:\"" + System.IO.Path.Combine(wpfDir, "WindowsBase.dll") + "\"");
+                argList.Add("/reference:\"" + System.IO.Path.Combine(fxDir, "System.Xaml.dll") + "\"");
+                argList.Add("/reference:\"" + System.IO.Path.Combine(fxDir, "System.Windows.Forms.dll") + "\"");
+                argList.Add("/reference:\"" + System.IO.Path.Combine(fxDir, "System.Drawing.dll") + "\"");
+                argList.Add("\"" + _appCsPath + "\"");
+                string args = string.Join(" ", argList.ToArray());
 
                 _progressBar.Value = 42;
                 _animProgress = 42.0;
                 _txtProgressStatus.Text = "Building native Windows FrostScreen.exe...";
+
+                lock (_logLock)
+                {
+                    _cscOutBuf.Length = 0;
+                    _cscErrBuf.Length = 0;
+                }
 
                 var psi = new ProcessStartInfo(cscPath, args)
                 {
                     CreateNoWindow = true,
                     UseShellExecute = false,
                     RedirectStandardOutput = true,
-                    RedirectStandardError = true
+                    RedirectStandardError = true,
+                    StandardOutputEncoding = Encoding.UTF8,
+                    StandardErrorEncoding = Encoding.UTF8
                 };
-                _compileProc = Process.Start(psi);
+                _compileProc = new Process();
+                _compileProc.StartInfo = psi;
+                _compileProc.OutputDataReceived += (s, ev) =>
+                {
+                    if (ev.Data != null)
+                    {
+                        lock (_logLock) { _cscOutBuf.AppendLine(ev.Data); }
+                    }
+                };
+                _compileProc.ErrorDataReceived += (s, ev) =>
+                {
+                    if (ev.Data != null)
+                    {
+                        lock (_logLock) { _cscErrBuf.AppendLine(ev.Data); }
+                    }
+                };
+                _compileProc.Start();
+                _compileProc.BeginOutputReadLine();
+                _compileProc.BeginErrorReadLine();
                 _timer.Start();
             }
             catch (Exception ex)
@@ -724,19 +830,19 @@ namespace FrostScreenSetupWizard
             }
 
             _timer.Stop();
+            try { _compileProc.WaitForExit(1500); } catch { }
             int exitCode = _compileProc.ExitCode;
-            string outText = "";
-            string errText = "";
-            try
+            string outText;
+            string errText;
+            lock (_logLock)
             {
-                outText = _compileProc.StandardOutput.ReadToEnd();
-                errText = _compileProc.StandardError.ReadToEnd();
+                outText = _cscOutBuf.ToString();
+                errText = _cscErrBuf.ToString();
             }
-            catch { }
             _compileProc.Dispose();
             _compileProc = null;
 
-            if (exitCode != 0)
+            if (exitCode != 0 || !File.Exists(_stageExePath))
             {
                 string combined = (outText + "\n" + errText).Trim();
                 ShowInstallError(string.IsNullOrEmpty(combined) ? ("Compiler exited with code " + exitCode) : combined);
@@ -750,35 +856,69 @@ namespace FrostScreenSetupWizard
         {
             try
             {
-                _progressBar.Value = 86;
-                _txtProgressStatus.Text = "Creating shortcuts & registering Windows Installed App...";
+                _progressBar.Value = 82;
+                _txtProgressStatus.Text = "Finalizing FrostScreen.exe...";
 
-                string[] uninstLines = new string[]
+                bool promoted = false;
+                Exception lastCopyEx = null;
+                for (int attempt = 0; attempt < 6; attempt++)
                 {
-                    "@echo off",
-                    "taskkill /F /IM FrostScreen.exe >nul 2>&1",
-                    "reg delete \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\" /v FrostScreen /f >nul 2>&1",
-                    "reg delete \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\FrostScreen\" /f >nul 2>&1",
-                    "del \"%UserProfile%\\Desktop\\FrostScreen.lnk\" >nul 2>&1",
-                    "rmdir /S /Q \"%AppData%\\Microsoft\\Windows\\Start Menu\\Programs\\FrostScreen\" >nul 2>&1",
-                    "start \"\" /b cmd /c ping -n 2 127.0.0.1 ^>nul ^& rmdir /S /Q \"" + _installDir + "\"",
-                    "exit /b"
-                };
-                File.WriteAllLines(_uninstallBatPath, uninstLines, Encoding.ASCII);
-
-                if (_chkDesktop.IsChecked == true)
+                    try
+                    {
+                        File.Copy(_stageExePath, _exePath, true);
+                        promoted = true;
+                        break;
+                    }
+                    catch (Exception ex)
+                    {
+                        lastCopyEx = ex;
+                        Thread.Sleep(220);
+                    }
+                }
+                try { if (File.Exists(_stageExePath)) File.Delete(_stageExePath); } catch { }
+                if (!promoted)
                 {
-                    string deskDir = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
-                    CreateShortcut(System.IO.Path.Combine(deskDir, "FrostScreen.lnk"), _exePath, _installDir, _icoPath, "FrostScreen Desktop Snow");
+                    throw lastCopyEx ?? new IOException("Could not write FrostScreen.exe to " + _installDir);
                 }
 
-                if (_chkStartMenu.IsChecked == true)
+                _progressBar.Value = 88;
+                _txtProgressStatus.Text = "Creating shortcuts & registering Windows Installed App...";
+
+                string deskDir = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+                string deskLnkPath = !string.IsNullOrEmpty(deskDir) ? System.IO.Path.Combine(deskDir, "FrostScreen.lnk") : "";
+                string smRoot = Environment.GetFolderPath(Environment.SpecialFolder.Programs);
+                string smDirPath = !string.IsNullOrEmpty(smRoot) ? System.IO.Path.Combine(smRoot, "FrostScreen") : "";
+
+                var uninstList = new System.Collections.Generic.List<string>();
+                uninstList.Add("@echo off");
+                uninstList.Add("chcp 65001 >nul");
+                uninstList.Add("taskkill /F /IM FrostScreen.exe >nul 2>&1");
+                uninstList.Add("reg delete \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\" /v FrostScreen /f >nul 2>&1");
+                uninstList.Add("reg delete \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\FrostScreen\" /f >nul 2>&1");
+                if (!string.IsNullOrEmpty(deskLnkPath))
                 {
-                    string smRoot = Environment.GetFolderPath(Environment.SpecialFolder.Programs);
-                    string smDir = System.IO.Path.Combine(smRoot, "FrostScreen");
-                    Directory.CreateDirectory(smDir);
-                    CreateShortcut(System.IO.Path.Combine(smDir, "FrostScreen.lnk"), _exePath, _installDir, _icoPath, "FrostScreen Desktop Snow");
-                    CreateShortcut(System.IO.Path.Combine(smDir, "Uninstall FrostScreen.lnk"), _uninstallBatPath, _installDir, _icoPath, "Uninstall FrostScreen");
+                    uninstList.Add("del /F /Q \"" + deskLnkPath + "\" >nul 2>&1");
+                }
+                uninstList.Add("del /F /Q \"%UserProfile%\\Desktop\\FrostScreen.lnk\" >nul 2>&1");
+                if (!string.IsNullOrEmpty(smDirPath))
+                {
+                    uninstList.Add("rmdir /S /Q \"" + smDirPath + "\" >nul 2>&1");
+                }
+                uninstList.Add("rmdir /S /Q \"%AppData%\\Microsoft\\Windows\\Start Menu\\Programs\\FrostScreen\" >nul 2>&1");
+                uninstList.Add("start \"\" /b cmd /c ping -n 2 127.0.0.1 ^>nul ^& rmdir /S /Q \"" + _installDir + "\"");
+                uninstList.Add("exit /b");
+                File.WriteAllLines(_uninstallBatPath, uninstList.ToArray(), new UTF8Encoding(false));
+
+                if (_chkDesktop.IsChecked == true && !string.IsNullOrEmpty(deskLnkPath))
+                {
+                    CreateShortcut(deskLnkPath, _exePath, _installDir, _icoPath, "FrostScreen Desktop Snow");
+                }
+
+                if (_chkStartMenu.IsChecked == true && !string.IsNullOrEmpty(smDirPath))
+                {
+                    Directory.CreateDirectory(smDirPath);
+                    CreateShortcut(System.IO.Path.Combine(smDirPath, "FrostScreen.lnk"), _exePath, _installDir, _icoPath, "FrostScreen Desktop Snow");
+                    CreateShortcut(System.IO.Path.Combine(smDirPath, "Uninstall FrostScreen.lnk"), _uninstallBatPath, _installDir, _icoPath, "Uninstall FrostScreen");
 
                     int sizeKb = 180;
                     try
@@ -797,7 +937,7 @@ namespace FrostScreenSetupWizard
                             key.SetValue("Publisher", "FrostScreen Studio");
                             key.SetValue("InstallLocation", _installDir);
                             key.SetValue("DisplayIcon", _icoPath);
-                            key.SetValue("UninstallString", '"' + _uninstallBatPath + '"');
+                            key.SetValue("UninstallString", "cmd.exe /c \"" + _uninstallBatPath + "\"");
                             key.SetValue("EstimatedSize", sizeKb, RegistryValueKind.DWord);
                             key.SetValue("NoModify", 1, RegistryValueKind.DWord);
                             key.SetValue("NoRepair", 1, RegistryValueKind.DWord);
@@ -823,11 +963,23 @@ namespace FrostScreenSetupWizard
                 _progressBar.Value = 100;
                 if (_chkLaunch.IsChecked == true && File.Exists(_exePath))
                 {
-                    Process.Start(new ProcessStartInfo(_exePath, "--tray") { WorkingDirectory = _installDir });
+                    for (int attempt = 0; attempt < 3; attempt++)
+                    {
+                        try
+                        {
+                            Process.Start(new ProcessStartInfo(_exePath, "--tray") { WorkingDirectory = _installDir });
+                            break;
+                        }
+                        catch
+                        {
+                            if (attempt == 2) throw;
+                            Thread.Sleep(250);
+                        }
+                    }
                 }
 
                 _txtDoneTitle.Text = "The installation was successful.";
-                _txtDoneSub.Text = "FrostScreen is installed and snowing on your desktop.";
+                _txtDoneSub.Text = "FrostScreen is installed and active on your desktop.";
                 _summaryTipBox.Visibility = Visibility.Visible;
                 ShowStep(3);
             }
@@ -861,15 +1013,51 @@ namespace FrostScreenSetupWizard
                 }
                 catch { }
 
-                string deskLnk = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "FrostScreen.lnk");
-                if (File.Exists(deskLnk)) File.Delete(deskLnk);
+                string deskDir = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+                if (!string.IsNullOrEmpty(deskDir))
+                {
+                    string deskLnk = System.IO.Path.Combine(deskDir, "FrostScreen.lnk");
+                    if (File.Exists(deskLnk)) File.Delete(deskLnk);
+                }
 
-                string smDir = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "FrostScreen");
-                if (Directory.Exists(smDir)) Directory.Delete(smDir, true);
+                string smRoot = Environment.GetFolderPath(Environment.SpecialFolder.Programs);
+                if (!string.IsNullOrEmpty(smRoot))
+                {
+                    string smDir = System.IO.Path.Combine(smRoot, "FrostScreen");
+                    if (Directory.Exists(smDir)) Directory.Delete(smDir, true);
+                }
 
                 _progressBar.Value = 85;
                 _txtProgressStatus.Text = "Cleaning up program files...";
-                if (Directory.Exists(_installDir)) Directory.Delete(_installDir, true);
+                if (Directory.Exists(_installDir))
+                {
+                    bool deleted = false;
+                    for (int attempt = 0; attempt < 5; attempt++)
+                    {
+                        try
+                        {
+                            Directory.Delete(_installDir, true);
+                            deleted = true;
+                            break;
+                        }
+                        catch
+                        {
+                            Thread.Sleep(200);
+                        }
+                    }
+                    if (!deleted && Directory.Exists(_installDir))
+                    {
+                        try
+                        {
+                            Process.Start(new ProcessStartInfo("cmd.exe", "/c ping -n 2 127.0.0.1 >nul & rmdir /S /Q \"" + _installDir + "\"")
+                            {
+                                CreateNoWindow = true,
+                                UseShellExecute = false
+                            });
+                        }
+                        catch { }
+                    }
+                }
 
                 _progressBar.Value = 100;
                 _txtDoneTitle.Text = "FrostScreen was uninstalled.";
@@ -892,8 +1080,9 @@ namespace FrostScreenSetupWizard
             try
             {
                 string appCs = (args != null && args.Length > 0) ? args[0] : "";
+                string selfBat = (args != null && args.Length > 1) ? args[1] : "";
                 var app = new Application();
-                app.Run(new SetupWindow(appCs));
+                app.Run(new SetupWindow(appCs, selfBat));
             }
             catch (Exception ex)
             {
